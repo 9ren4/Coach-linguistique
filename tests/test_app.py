@@ -12,55 +12,92 @@ import app
 
 class Pieces(unittest.TestCase):
     def test_split_reply(self):
-        self.assertEqual(app.split_reply("Ah, super !\n\nFIX: **je suis allé** - use être"),
-                         ("Ah, super !", "je suis allé - use être"))
-        self.assertEqual(app.split_reply("Ça va ?\n"), ("Ça va ?", ""))
+        self.assertEqual(app.split_reply("Ah, super !\n\nSAY: ah, soo-pehr\nFIX: **je suis allé** - use être"),
+                         ("Ah, super !", "ah, soo-pehr", "je suis allé - use être"))
+        self.assertEqual(app.split_reply("Ça va ?\n"), ("Ça va ?", "", ""))
 
-    def test_silence_is_not_transcribed(self):
-        self.assertEqual(app.transcribe(np.zeros(16000, dtype=np.float32)), "")
+    def test_quiet_noise_is_not_speech(self):
+        noise = np.random.default_rng(0).normal(0, 0.003, (100, app.CHUNK)).astype(np.float32)
+        self.assertIsNone(app.next_utterance(iter(noise)))
+
+    def test_blocked_microphone_is_reported(self):
+        with self.assertRaises(app.UserError):
+            app.next_utterance(iter(np.zeros((200, app.CHUNK), dtype=np.float32)))
+
+
+class Conversation(unittest.TestCase):
+    def setUp(self):
+        self.partner = app.Partner()
+        self.said = []
+        self.partner.say = self.said.append
+
+    def turn(self, think):
+        with mock.patch.multiple(app, microphone=lambda: iter(()), next_utterance=lambda *a: np.ones(1),
+                                 transcribe=lambda a: "Bonjour", think=think):
+            self.partner.step()
+
+    def test_greets_first_then_answers(self):
+        self.partner.step()
+        self.turn(lambda history, level: ("Salut !", "sah-loo", ""))
+        self.assertEqual(self.said, [app.GREETING, "Salut !"])
+        self.assertEqual(self.partner.turns[1]["heard"], "Bonjour")
+
+    def test_failed_turn_is_not_remembered(self):
+        self.partner.step()
+        with self.assertRaises(app.UserError):
+            self.turn(mock.Mock(side_effect=app.UserError("nope")))
+        self.assertEqual(len(self.partner.turns), 1)
+
+    def test_starting_over_drops_a_late_reply(self):
+        self.partner.step()
+
+        def think(history, level):
+            self.partner.reset()
+            return "Trop tard", "", ""
+        self.turn(think)
+        self.assertEqual(self.partner.turns, [])
+
+    def test_replay_works_while_paused(self):
+        self.partner.step()
+        self.partner.set_paused(True)
+        self.partner.ask_replay(0)
+        self.partner.step()
+        self.assertEqual(self.said, [app.GREETING, app.GREETING])
 
 
 class Server(unittest.TestCase):
     def setUp(self):
-        app.history.clear()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        patch = mock.patch.object(app, "partner", app.Partner())
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
 
-    def post(self, path, body=b"", **headers):
+    def ask(self, method, path, **headers):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
-        connection.request("POST", path, body, headers)
+        connection.request(method, path, headers=headers)
         response = connection.getresponse()
         result = response.status, json.loads(response.read())
         connection.close()
         return result
 
     def test_other_websites_are_refused(self):
-        self.assertEqual(self.post("/reset", Origin="https://evil.example")[0], 403)
-        self.assertEqual(self.post("/reset", Host="evil.example")[0], 403)
+        self.assertEqual(self.ask("POST", "/reset", Origin="https://evil.example")[0], 403)
+        self.assertEqual(self.ask("GET", "/state", Host="evil.example")[0], 403)
 
     def test_bad_input_is_refused(self):
-        self.assertEqual(self.post("/talk?level=nope", b"0000")[0], 400)
-        self.assertEqual(self.post("/talk", b"123")[0], 400)
+        for path in ("/level?value=nope", "/replay?value=0", "/pause", "/other"):
+            self.assertEqual(self.ask("POST", path)[0], 400)
 
-    def test_turn_is_remembered_and_reset(self):
-        with mock.patch.multiple(app, transcribe=lambda a: "Bonjour", think=lambda h, l: ("Salut !", ""),
-                                 speak=lambda t, s: b"wav"):
-            status, data = self.post("/talk", b"\0" * 4)
-        self.assertEqual((status, data["heard"], data["reply"]), (200, "Bonjour", "Salut !"))
-        self.assertEqual(app.history, [("user", "Bonjour"), ("claude", "Salut !")])
-        self.post("/reset")
-        self.assertEqual(app.history, [])
-
-    def test_failed_turn_is_not_remembered(self):
-        def fail(*_):
-            raise app.UserError("nope")
-        with mock.patch.multiple(app, transcribe=lambda a: "Bonjour", think=fail):
-            self.assertEqual(self.post("/talk", b"\0" * 4), (422, {"error": "nope"}))
-        self.assertEqual(app.history, [])
+    def test_settings_change(self):
+        self.ask("POST", "/level?value=advanced")
+        self.ask("POST", "/pause?value=on")
+        state = self.ask("GET", "/state")[1]
+        self.assertEqual((state["level"], state["paused"]), ("advanced", True))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,8 @@
-"""French voice partner: speak French, hear Claude answer in French.
+"""French voice partner: a hands-free French conversation.
 
-The three steps are the functions transcribe(), think() and speak().
-Replace any one of them to use a different engine.
+The steps are the functions next_utterance(), transcribe(), think() and speak().
+Replace any one of them to use a different engine. Partner.run() joins them up.
 """
-import base64
 import json
 import os
 import re
@@ -11,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -22,9 +22,12 @@ PORT = int(os.environ.get("PORT", "8000"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "haiku")
 VOICE = os.environ.get("VOICE", "Thomas")
+PAUSE = float(os.environ.get("PAUSE", "1.5"))  # seconds of silence that end your turn
 
 SAMPLE_RATE = 16_000
-MAX_BYTES = SAMPLE_RATE * 4 * 120  # two minutes of 32-bit audio
+CHUNK = 512  # samples the speech detector needs at a time
+MAX_SPEECH = 60  # seconds
+PLAYER = ["afplay"]
 MAX_TURNS = 20
 PAGE = Path(__file__).parent / "static" / "index.html"
 
@@ -35,38 +38,74 @@ LEVELS = {
 }
 SPEEDS = {"slow": 130, "normal": 175, "fast": 210}  # words per minute
 
+GREETING = "Bonjour ! Comment ça va aujourd'hui ?"
+GREETING_SOUNDS = "bohn-zhoor! koh-mahn sah vah oh-zhoor-dwee?"
+
 PROMPT = """You are a warm, curious French conversation partner. The learner is {level}.
 Their messages are transcripts of speech. Answer in French and usually end with one simple question.
 Your answer is read aloud: plain sentences only, no markdown, emoji or lists.
+After your answer, always add a line that starts with "SAY:" and shows how to pronounce the whole
+answer, for an English speaker who can't read phonetic symbols. Use simple English-style sounds with
+hyphens between syllables, include liaisons, leave out silent letters, and write nasal vowels as
+ahn, ohn, an. Example: "Comment allez-vous ?" becomes "koh-mahn tah-lay voo?"
 If the learner's latest message has a real grammar or vocabulary mistake, add a final line that
 starts with "FIX:" and gives the corrected French and a short reason in simple English.
 Ignore spelling, punctuation, capitals, and endings that sound the same aloud, because the
-transcriber chose those. If there is no mistake, do not write a FIX line."""
+transcriber chose those. If there is no mistake, do not write a FIX line.
+Order: your answer, then SAY, then FIX if needed."""
 
 
 class UserError(Exception):
     """A problem worth showing to the person using the app."""
 
 
-# MLX models must stay on one thread, so all transcription runs on this one.
-whisper_thread = ThreadPoolExecutor(max_workers=1)
+def microphone():
+    """Yield short pieces of sound. The microphone is on only while this runs."""
+    import sounddevice
+
+    try:
+        with sounddevice.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=CHUNK) as stream:
+            while True:
+                yield stream.read(CHUNK)[0][:, 0].copy()
+    except sounddevice.PortAudioError as error:
+        raise UserError(f"The microphone didn't work: {error}") from None
 
 
-def _transcribe(audio):
+def next_utterance(chunks, interrupted=lambda: False, on_speech=lambda: None):
+    """Wait for someone to speak and finish. Returns the audio, or None if interrupted."""
+    from silero_vad import VADIterator, load_silero_vad
+
+    detector = VADIterator(load_silero_vad(onnx=True), sampling_rate=SAMPLE_RATE, min_silence_duration_ms=int(PAUSE * 1000))
+    before = deque(maxlen=16)  # half a second, so the first word isn't clipped
+    speech, silent_chunks = None, 0
+    for chunk in chunks:
+        if interrupted():
+            return None
+        # macOS sends pure zeros when the microphone is blocked.
+        silent_chunks = 0 if chunk.any() else silent_chunks + 1
+        if silent_chunks * CHUNK > SAMPLE_RATE * 5:
+            raise UserError("No sound from the microphone. Allow Terminal in System Settings > Privacy & Security > Microphone.")
+        event = detector(chunk) or {}
+        if speech is None:
+            before.append(chunk)
+            if "start" in event:
+                speech = list(before)
+                on_speech()
+        else:
+            speech.append(chunk)
+            if "end" in event or len(speech) * CHUNK > SAMPLE_RATE * MAX_SPEECH:
+                return np.concatenate(speech)
+    return None
+
+
+def transcribe(audio):
+    """Turn 16 kHz mono float32 audio into French text, on this Mac."""
     import mlx_whisper
 
     result = mlx_whisper.transcribe(
         audio, path_or_hf_repo=WHISPER_MODEL, language="fr", condition_on_previous_text=False
     )
-    return " ".join(s["text"].strip() for s in result["segments"] if s["no_speech_prob"] < 0.6)
-
-
-def transcribe(audio):
-    """Turn 16 kHz mono float32 audio into French text, on this Mac."""
-    # Whisper invents words when given silence, so reject it first.
-    if len(audio) < SAMPLE_RATE * 0.3 or np.sqrt(np.mean(audio**2)) < 0.002:
-        return ""
-    return whisper_thread.submit(_transcribe, audio).result().strip()
+    return " ".join(s["text"].strip() for s in result["segments"] if s["no_speech_prob"] < 0.6).strip()
 
 
 def think(history, level):
@@ -99,9 +138,13 @@ def think(history, level):
 
 
 def split_reply(text):
-    """Separate the spoken reply from the correction."""
-    reply, _, fix = re.sub(r"\*\*", "", text).partition("FIX:")
-    return re.sub(r"^(You|Claude):\s*", "", reply.strip()), fix.strip()
+    """Separate the spoken reply from its pronunciation and the correction."""
+    reply, *rest = re.split(r"^\s*(SAY|FIX):", text.replace("**", ""), flags=re.MULTILINE)
+    notes = {label: note.strip() for label, note in zip(rest[::2], rest[1::2])}
+    reply = re.sub(r"^(You|Claude):\s*", "", reply.strip())
+    if not reply:
+        raise UserError("Claude's answer was empty. Try again.")
+    return reply, notes.get("SAY", ""), notes.get("FIX", "")
 
 
 def speak(text, speed):
@@ -119,19 +162,91 @@ def speak(text, speed):
         return path.read_bytes()
 
 
-history = []
-turn_lock = threading.Lock()
+class Partner:
+    """The conversation. run() stays on one thread; the web page only changes settings."""
 
+    def __init__(self):
+        self.turns = []
+        self.session = 0
+        self.status, self.error = "starting", ""
+        self.level, self.speed = "beginner", "slow"
+        self.paused, self.replay = False, None
+        self.interrupt = threading.Event()
 
-def take_turn(audio, level, speed):
-    with turn_lock:
+    def state(self):
+        return {"session": self.session, "status": self.status, "error": self.error, "level": self.level,
+                "speed": self.speed, "paused": self.paused, "turns": list(self.turns)}
+
+    def reset(self):
+        self.session += 1
+        self.turns, self.error, self.replay = [], "", None
+        self.interrupt.set()
+
+    def set_paused(self, paused):
+        self.paused = paused
+        self.interrupt.set()
+
+    def ask_replay(self, number):
+        self.replay = self.turns[number]["reply"]
+        self.interrupt.set()
+
+    def say(self, text):
+        self.status = "speaking"
+        with tempfile.NamedTemporaryFile(suffix=".wav") as file:
+            file.write(speak(text, self.speed))
+            file.flush()
+            player = subprocess.Popen([*PLAYER, file.name])
+            while player.poll() is None:
+                if self.interrupt.wait(0.05):
+                    player.terminate()
+                    player.wait()
+
+    def step(self):
+        """Do the next thing: replay, wait, greet, or take one turn."""
+        self.interrupt.clear()
+        if self.replay:
+            text, self.replay = self.replay, None
+            return self.say(text)
+        if self.paused:
+            self.status = "paused"
+            self.interrupt.wait()
+            return
+        if not self.turns:
+            self.turns.append({"heard": "", "reply": GREETING, "pronunciation": GREETING_SOUNDS, "fix": ""})
+            return self.say(GREETING)
+        session, self.status = self.session, "listening"
+        audio = next_utterance(microphone(), self.interrupt.is_set, lambda: setattr(self, "status", "hearing"))
+        if audio is None:
+            return
+        self.status, self.error = "thinking", ""
         heard = transcribe(audio)
         if not heard:
-            raise UserError("I didn't hear anything. Hold the button while you speak.")
-        reply, fix = think([*history[-MAX_TURNS:], ("user", heard)], level)
-        wav = speak(reply, speed)
-        history.extend([("user", heard), ("claude", reply)])
-        return {"heard": heard, "reply": reply, "fix": fix, "audio": base64.b64encode(wav).decode()}
+            return
+        history = []
+        for turn in self.turns[-MAX_TURNS:]:
+            history += [("user", turn["heard"])] if turn["heard"] else []
+            history.append(("claude", turn["reply"]))
+        reply, pronunciation, fix = think([*history, ("user", heard)], self.level)
+        if session != self.session:
+            return  # the learner started over while Claude was thinking
+        self.turns.append({"heard": heard, "reply": reply, "pronunciation": pronunciation, "fix": fix})
+        if not self.interrupt.is_set():
+            self.say(reply)
+
+    def run(self):
+        while True:
+            try:
+                self.step()
+            except UserError as error:
+                self.error = str(error)
+                time.sleep(1)
+            except Exception as error:
+                print(f"Error: {error!r}", file=sys.stderr)
+                self.error = "Something went wrong. See the terminal window."
+                time.sleep(1)
+
+
+partner = Partner()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -158,7 +273,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.is_local():
             return self.send(403, {"error": "Forbidden"})
-        if urlparse(self.path).path != "/":
+        path = urlparse(self.path).path
+        if path == "/state":
+            return self.send(200, partner.state())
+        if path != "/":
             return self.send(404, {"error": "Not found"})
         self.send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
 
@@ -167,42 +285,35 @@ class Handler(BaseHTTPRequestHandler):
         if not self.is_local():
             return self.send(403, {"error": "Forbidden"})
         url = urlparse(self.path)
+        value = parse_qs(url.query).get("value", [""])[0]
         if url.path == "/reset":
-            with turn_lock:
-                history.clear()
-            return self.send(200, {})
-        if url.path != "/talk":
-            return self.send(404, {"error": "Not found"})
-        query = parse_qs(url.query)
-        level, speed = query.get("level", ["beginner"])[0], query.get("speed", ["slow"])[0]
-        length = self.headers.get("Content-Length", "")
-        if level not in LEVELS or speed not in SPEEDS or not length.isdigit() or int(length) % 4:
+            partner.reset()
+        elif url.path == "/pause" and value in ("on", "off"):
+            partner.set_paused(value == "on")
+        elif url.path == "/level" and value in LEVELS:
+            partner.level = value
+        elif url.path == "/speed" and value in SPEEDS:
+            partner.speed = value
+        elif url.path == "/replay" and value.isdecimal() and int(value) < len(partner.turns):
+            partner.ask_replay(int(value))
+        else:
             return self.send(400, {"error": "Bad request"})
-        if int(length) > MAX_BYTES:
-            return self.send(413, {"error": "That was too long. Keep it under two minutes."})
-        audio = np.frombuffer(self.rfile.read(int(length)), dtype="<f4")
-        if not np.isfinite(audio).all():
-            return self.send(400, {"error": "Bad audio"})
-        try:
-            self.send(200, take_turn(audio, level, speed))
-        except UserError as error:
-            self.send(422, {"error": str(error)})
-        except BrokenPipeError:
-            pass
-        except Exception as error:
-            print(f"Error: {error!r}", file=sys.stderr)
-            self.send(500, {"error": "Something went wrong. See the terminal window."})
+        self.send(200, partner.state())
 
 
 def main():
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print("Loading speech recognition (the first run downloads about 1.6 GB)...", flush=True)
-    whisper_thread.submit(_transcribe, np.zeros(SAMPLE_RATE, dtype=np.float32)).result()
-    print(f"Ready: http://localhost:{PORT}  (press Control-C to stop)", flush=True)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError:
+        sys.exit(f"Address {PORT} is already in use. Is the app already running in another window?")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     if "--open" in sys.argv:
         subprocess.run(["open", f"http://localhost:{PORT}"])
     try:
-        server.serve_forever()
+        print("Loading speech recognition (the first run downloads about 1.6 GB)...", flush=True)
+        transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32))
+        print(f"Ready. Just speak French. Text: http://localhost:{PORT}  (Control-C to stop)", flush=True)
+        partner.run()
     except KeyboardInterrupt:
         print("\nAu revoir !")
 

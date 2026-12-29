@@ -1,1 +1,55 @@
 # Coach-linguistique
+
+A French voice partner. Hold a button, speak French, and hear Claude answer in French. Mistakes are corrected on screen in simple English.
+
+```
+your voice → Whisper → Claude Code → Mac voice → your speakers
+            (your Mac)   (online)     (your Mac)
+```
+
+Your recordings stay on your Mac and are never saved. The text of the conversation is sent to Anthropic to get each reply.
+
+## What you need
+
+- A Mac with an Apple chip (M1 or later) and about 3 GB of free space
+- [uv](https://docs.astral.sh/uv/), which installs Python and the packages
+- [Claude Code](https://code.claude.com/docs), installed and signed in
+
+## Start
+
+Double-click `start.command`, or run:
+
+```sh
+uv run python app.py --open
+```
+
+The first start downloads the speech model (about 1.6 GB). Allow the microphone when your browser asks. Press Control-C in the terminal to stop.
+
+## Settings
+
+Level and speed are on the page. These can be set in the terminal before starting:
+
+| Name | Default | What it changes |
+|---|---|---|
+| `VOICE` | `Thomas` | Any French voice listed by `say -v '?'` |
+| `CLAUDE_MODEL` | `haiku` | The Claude model |
+| `WHISPER_MODEL` | `mlx-community/whisper-large-v3-turbo` | The speech recognition model |
+| `PORT` | `8000` | The local address |
+
+## Claude account
+
+The app runs your own copy of Claude Code, so it uses whichever account you are signed in to and counts towards that plan's limits. It never sees your login details. It ignores `ANTHROPIC_API_KEY`. Check [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) before building this into something you offer to other people.
+
+## Changing the parts
+
+`app.py` has one function for each step: `transcribe()`, `think()` and `speak()`. Replace one to use another engine. Windows and Linux would need new versions of `transcribe()` and `speak()`.
+
+Whisper sometimes tidies up what you said, so small mistakes can go unnoticed, and the app doesn't judge pronunciation.
+
+## Tests
+
+```sh
+uv run python -m unittest
+```
+
+MIT licence.

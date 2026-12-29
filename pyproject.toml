@@ -1,0 +1,11 @@
+[project]
+name = "french-voice-partner"
+version = "0.1.0"
+description = "Speak French with Claude: local speech recognition, local voice, no API key."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11,<3.14"
+dependencies = ["mlx-whisper", "numpy"]
+
+[tool.uv]
+package = false

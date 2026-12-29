@@ -20,6 +20,11 @@ button, select { font: inherit; font-size: .85rem; padding: 4px 10px; border: 1p
 .sounds { font-size: .95rem; opacity: .8; }
 .fix { color: var(--fix); font-size: .95rem; }
 #status { min-height: 1.5em; margin: 0; text-align: center; }
+.more { border-left: 3px solid var(--line); margin: 8px 0 8px 4px; padding-left: 12px; font-size: .95rem; }
+.more p { white-space: pre-line; }
+.words { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 0 0 10px; }
+.words dt { font-weight: 600; }
+.words dd { margin: 0; }
 #pause { font-size: 1.05rem; padding: 14px; border-radius: 12px; }
 #status.listening, #status.hearing { color: light-dark(#146c2e, #7fd694); }
 #error { color: var(--fix); margin: 0; text-align: center; }
@@ -58,6 +63,52 @@ function addLine(parent, kind, text, lang) {
   return line;
 }
 
+// A button that asks Claude the first time, then just shows or hides the answer.
+function addMore(parent, label, path, number, fill) {
+  const button = document.createElement("button");
+  const box = document.createElement("div");
+  button.textContent = label;
+  button.setAttribute("aria-expanded", "false");
+  box.className = "more";
+  box.hidden = true;
+  let loaded = false;
+  button.onclick = async () => {
+    box.hidden = !box.hidden;
+    button.setAttribute("aria-expanded", String(!box.hidden));
+    if (loaded || box.hidden) return;
+    button.disabled = true;
+    box.textContent = "Asking Claude…";
+    try {
+      const response = await fetch(`/${path}?value=${number}`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error);
+      box.replaceChildren();
+      fill(box, data);
+      loaded = true;
+    } catch (error) {
+      box.textContent = error instanceof TypeError ? "The app has stopped." : error.message;
+    }
+    button.disabled = false;
+    box.scrollIntoView({ block: "nearest" });
+  };
+  parent.append(button, box);
+}
+
+function fillTranslation(box, data, number) {
+  addLine(box, "english", data.text);
+  const list = document.createElement("dl");
+  list.className = "words";
+  for (const [french, english] of data.words) {
+    const word = document.createElement("dt"), meaning = document.createElement("dd");
+    word.textContent = french;
+    word.lang = "fr";
+    meaning.textContent = english;
+    list.append(word, meaning);
+  }
+  box.append(list);
+  addMore(box, "Grammar", "grammar", number, (inner, grammar) => addLine(inner, "grammar", grammar.text));
+}
+
 function addTurn(data, number) {
   const turn = document.createElement("section");
   turn.className = "turn";
@@ -70,6 +121,7 @@ function addTurn(data, number) {
   reply.append(replay);
   if (data.pronunciation) addLine(turn, "sounds", "Say it: " + data.pronunciation);
   if (data.fix) addLine(turn, "fix", "Fix: " + data.fix);
+  addMore(turn, "English translation", "translation", number, (box, answer) => fillTranslation(box, answer, number));
   $("log").append(turn);
   turn.scrollIntoView({ block: "end" });
 }

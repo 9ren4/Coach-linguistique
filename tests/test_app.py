@@ -16,6 +16,11 @@ class Pieces(unittest.TestCase):
                          ("Ah, super !", "ah, soo-pehr", "je suis allé - use être"))
         self.assertEqual(app.split_reply("Ça va ?\n"), ("Ça va ?", "", ""))
 
+    def test_translation_is_split_into_words(self):
+        with mock.patch.object(app, "ask_claude", return_value="How are you?\n\nComment = how\nallez-vous = are you"):
+            self.assertEqual(app.translate("Comment allez-vous ?"),
+                             {"text": "How are you?", "words": [["Comment", "how"], ["allez-vous", "are you"]]})
+
     def test_quiet_noise_is_not_speech(self):
         noise = np.random.default_rng(0).normal(0, 0.003, (100, app.CHUNK)).astype(np.float32)
         self.assertIsNone(app.next_utterance(iter(noise)))
@@ -90,8 +95,15 @@ class Server(unittest.TestCase):
         self.assertEqual(self.ask("GET", "/state", Host="evil.example")[0], 403)
 
     def test_bad_input_is_refused(self):
-        for path in ("/level?value=nope", "/replay?value=0", "/pause", "/other"):
+        for path in ("/level?value=nope", "/replay?value=0", "/translation?value=0", "/grammar?value=-1", "/pause", "/other"):
             self.assertEqual(self.ask("POST", path)[0], 400)
+
+    def test_grammar_and_errors(self):
+        app.partner.turns.append({"reply": "Salut !"})
+        with mock.patch.object(app, "ask_claude", return_value="Salut is informal."):
+            self.assertEqual(self.ask("POST", "/grammar?value=0"), (200, {"text": "Salut is informal."}))
+        with mock.patch.object(app, "ask_claude", side_effect=app.UserError("nope")):
+            self.assertEqual(self.ask("POST", "/translation?value=0"), (422, {"error": "nope"}))
 
     def test_settings_change(self):
         self.ask("POST", "/level?value=advanced")

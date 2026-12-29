@@ -2,6 +2,8 @@
 
 A hands-free French conversation partner. Start the app and it greets you aloud. Speak French, stop when you finish, and Claude answers in French, then listens again. Each answer comes with a simple pronunciation guide, and mistakes are corrected on screen in simple English.
 
+Press **English translation** under an answer to see the whole meaning and a word-by-word list. Press **Grammar** inside it for an explanation. Claude writes these only when you ask.
+
 ```
 your voice → Whisper → Claude Code → Mac voice → your speakers
             (your Mac)   (online)     (your Mac)

@@ -55,6 +55,19 @@ transcriber chose those. If there is no mistake, do not write a FIX line.
 Order: your answer, then SAY, then FIX if needed."""
 
 
+TRANSLATE_PROMPT = """Translate the French text for an English-speaking learner.
+Line 1: a natural English translation of the whole text.
+Then one line for every French word, in order, written as: French = English meaning here
+Keep contractions such as "j'ai" or "s'appelle" as one item, and keep fixed phrases such as
+"est-ce que" or "aujourd'hui" together. Skip punctuation. Write nothing else, and no markdown."""
+
+GRAMMAR_PROMPT = """Explain the grammar of the French text to a learner. The learner is {level}.
+Write in simple English and explain any grammar term you use. Cover the two to four points that
+matter most in this text, such as verb forms, gender, word order or question forms.
+Write each point as one short paragraph that quotes the French words and says why they take that
+form. Put a blank line between points. Plain text only: no markdown, headings or introduction."""
+
+
 class UserError(Exception):
     """A problem worth showing to the person using the app."""
 
@@ -109,19 +122,24 @@ def transcribe(audio):
 
 
 def think(history, level):
-    """Get Claude's reply through the Claude Code login on this computer."""
+    """Get Claude's next reply, its pronunciation and any correction."""
     earlier = "\n".join(f"{'Learner' if who == 'user' else 'You'}: {text}" for who, text in history[:-1])
     message = (
         f"Earlier conversation, already corrected:\n{earlier or '(none)'}\n\n"
         f"The learner's latest message:\n{history[-1][1]}\n\n"
         "Write your reply, without a name label. Only the latest message may get a FIX line."
     )
+    return split_reply(ask_claude(PROMPT.format(level=LEVELS[level]), message))
+
+
+def ask_claude(instructions, message):
+    """Send one message through the Claude Code login on this computer."""
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
     env["MAX_THINKING_TOKENS"] = "0"
     command = [
         "claude", "-p", "--model", CLAUDE_MODEL, "--tools", "", "--setting-sources", "",
         "--strict-mcp-config", "--no-session-persistence",
-        "--system-prompt", PROMPT.format(level=LEVELS[level]),
+        "--system-prompt", instructions,
     ]
     try:
         done = subprocess.run(
@@ -134,7 +152,18 @@ def think(history, level):
     if done.returncode or not done.stdout.strip():
         detail = (done.stdout.strip() or done.stderr.strip())[:300]
         raise UserError(f"Claude couldn't answer: {detail or 'unknown error'}")
-    return split_reply(done.stdout)
+    return done.stdout.strip()
+
+
+def translate(text):
+    """Return the English translation and a list of (French, English) words."""
+    first, *rest = ask_claude(TRANSLATE_PROMPT, text).replace("**", "").splitlines()
+    words = [[part.strip() for part in line.split(" = ", 1)] for line in rest if " = " in line]
+    return {"text": first.strip(), "words": words}
+
+
+def explain_grammar(text, level):
+    return {"text": ask_claude(GRAMMAR_PROMPT.format(level=LEVELS[level]), text).replace("**", "")}
 
 
 def split_reply(text):
@@ -296,6 +325,13 @@ class Handler(BaseHTTPRequestHandler):
             partner.speed = value
         elif url.path == "/replay" and value.isdecimal() and int(value) < len(partner.turns):
             partner.ask_replay(int(value))
+        elif url.path in ("/translation", "/grammar") and value.isdecimal() and int(value) < len(partner.turns):
+            text = partner.turns[int(value)]["reply"]
+            try:
+                answer = translate(text) if url.path == "/translation" else explain_grammar(text, partner.level)
+            except UserError as error:
+                return self.send(422, {"error": str(error)})
+            return self.send(200, answer)
         else:
             return self.send(400, {"error": "Bad request"})
         self.send(200, partner.state())

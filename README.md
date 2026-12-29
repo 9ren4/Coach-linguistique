@@ -52,4 +52,12 @@ Whisper sometimes tidies up what you said, so small mistakes can go unnoticed, a
 uv run python -m unittest
 ```
 
-MIT licence.
+## Credits
+
+- Speech recognition: [Whisper](https://github.com/openai/whisper) by OpenAI, using [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) and the [model converted by the MLX community](https://huggingface.co/mlx-community/whisper-large-v3-turbo)
+- Replies: [Claude](https://claude.com) by Anthropic, through Claude Code
+- Voice: Apple's built-in macOS voices
+
+## Licence
+
+This app's code is under the [MIT licence](LICENSE). The tools above have their own licences and terms.
